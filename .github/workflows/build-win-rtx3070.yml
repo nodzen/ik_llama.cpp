@@ -1,0 +1,96 @@
+name: Build Windows CUDA 13.3 znver3 sm_86
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CMAKE_ARGS: "-DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DGGML_RPC=OFF"
+
+jobs:
+  win-cuda-znver3:
+    runs-on: windows-2022
+    steps:
+      - name: Clone
+        uses: actions/checkout@v6
+
+      - name: Install CUDA Toolkit 13.3
+        uses: ./.github/actions/windows-setup-cuda
+        with:
+          cuda_version: '13.3'
+
+      - name: Install Ninja
+        run: choco install ninja -y
+
+      - name: Detect Visual Studio and Clang
+        shell: pwsh
+        run: |
+          if (Test-Path 'C:\Program Files\Microsoft Visual Studio\2022\Enterprise') {
+            $vs = 'C:\Program Files\Microsoft Visual Studio\2022\Enterprise'
+          } elseif (Test-Path 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools') {
+            $vs = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools'
+          } else {
+            throw "Visual Studio not found"
+          }
+          $llvm = Join-Path $vs 'VC\Tools\Llvm\x64'
+          Add-Content -Path $env:GITHUB_ENV -Value ("VS_DIR=" + $vs)
+          Add-Content -Path $env:GITHUB_ENV -Value ("LLVM_DIR=" + $llvm)
+
+      - name: Build
+        shell: cmd
+        run: |
+          call "%VS_DIR%\VC\Auxiliary\Build\vcvarsall.bat" x64
+          set "CC=%LLVM_DIR%\bin\clang-cl.exe"
+          set "CXX=%LLVM_DIR%\bin\clang-cl.exe"
+          set "CFLAGS=/clang:-march=znver3 /clang:-mtune=znver3 /clang:-fvectorize /clang:-ffp-model=fast /clang:-fno-finite-math-only /clang:-Wno-format /clang:-Wno-unused-variable /clang:-Wno-unused-function /clang:-Wno-gnu-zero-variadic-macro-arguments"
+          set "CXXFLAGS=/EHsc /clang:-march=znver3 /clang:-mtune=znver3 /clang:-fvectorize /clang:-ffp-model=fast /clang:-fno-finite-math-only /clang:-Wno-format /clang:-Wno-unused-variable /clang:-Wno-unused-function /clang:-Wno-gnu-zero-variadic-macro-arguments"
+          cmake -S . -B build -G "Ninja Multi-Config" ^
+            -DCMAKE_SYSTEM_NAME=Windows ^
+            -DCMAKE_SYSTEM_PROCESSOR=x86_64 ^
+            -DCMAKE_C_COMPILER="%CC%" ^
+            -DCMAKE_CXX_COMPILER="%CXX%" ^
+            -DLLAMA_FATAL_WARNINGS=OFF ^
+            -DGGML_NATIVE=OFF ^
+            -DGGML_CPU_ALL_VARIANTS=OFF ^
+            -DGGML_OPENMP=ON ^
+            -DGGML_AVX2=ON ^
+            -DGGML_AVX512=OFF ^
+            -DGGML_CUDA=ON ^
+            -DCMAKE_CUDA_ARCHITECTURES=86 ^
+            -DGGML_SCHED_MAX_COPIES=1 ^
+            -DGGML_CUDA_IQK_FORCE_BF16=1 ^
+            -DGGML_MAX_CONTEXTS=2048 ^
+            -DGGML_CUDA_USE_GRAPHS=ON ^
+            -DLLAMA_CURL=OFF ^
+            -DCMAKE_C_FLAGS="%CFLAGS%" ^
+            -DCMAKE_CXX_FLAGS="%CXXFLAGS%" ^
+            -DCMAKE_CUDA_COMPILER="%CUDA_PATH%\bin\nvcc.exe" ^
+            -DCMAKE_CUDA_STANDARD=17 ^
+            %CMAKE_ARGS%
+          set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
+          cmake --build build --config Release --target llama-server llama-bench -j %NINJA_JOBS%
+
+      - name: Pack artifacts
+        shell: pwsh
+        run: |
+          $redistRoot = Join-Path $env:VS_DIR "VC\Redist\MSVC"
+          $msvcDirs = Get-ChildItem -Path $redistRoot -Directory | Sort-Object Name -Descending
+          foreach ($d in $msvcDirs) {
+            $searchRoot = Join-Path $d.FullName "debug_nonredist\x64"
+            if (Test-Path $searchRoot) {
+              $dll = Get-ChildItem -Path $searchRoot -Filter "libomp140*.dll" -Recurse -File | Select-Object -First 1
+              if ($dll) {
+                Copy-Item -Path $dll.FullName -Destination ".\build\bin\Release\" -Force
+                break
+              }
+            }
+          }
+          7z a ik_llama-win-cuda-13.3-znver3-sm86.zip .\build\bin\Release\*
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: ik_llama-win-cuda-13.3-znver3-sm86
+          path: ik_llama-win-cuda-13.3-znver3-sm86.zip
